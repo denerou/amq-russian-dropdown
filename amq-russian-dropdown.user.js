@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         AMQ Russian Dropdown
-// @version      4.2
+// @version      4.21
 // @description
 // @author       denero
 // @match        https://animemusicquiz.com/*
@@ -28,7 +28,6 @@
 
   const MAX_PATTERN_TRANSLITERATION_LENGTH = 40;
 
-  // === Persistence & prefetch =====================================
   const DB_STORAGE_KEY = "amq-russian-dropdown-db-v2";
   const DB_STORAGE_VERSION = 2;
   const DB_STORAGE_MAX_BYTES = 4 * 1024 * 1024;
@@ -59,10 +58,9 @@
 
   const annIdToMalIdMap = new Map();
 
-  // === Local persistent DB ========================================
-  const animeDatabase = new Map();     // animeKey -> anime
-  const animeBigrams = new Map();      // animeKey -> Set<bigram>
-  const bigramIndex = new Map();       // bigram -> Set<animeKey>
+  const animeDatabase = new Map();
+  const animeBigrams = new Map();
+  const bigramIndex = new Map();
   let saveTimer = null;
   let dbDirty = false;
 
@@ -121,19 +119,18 @@
         continue;
       }
 
-      if (/\s/u.test(character)) {
+      if (/\s/u.test(character) || /[\p{P}\p{S}]/u.test(character)) {
         let sepCount = 1;
-        while (index + 1 < characters.length && /\s/u.test(characters[index + 1])) {
+        while (
+          index + 1 < characters.length &&
+          (/\s/u.test(characters[index + 1]) || /[\p{P}\p{S}]/u.test(characters[index + 1]))
+        ) {
           sepCount++;
           index++;
         }
-        if (sepCount === 1) {
-          pattern += "[\\s\\p{P}\\p{S}]+";
-        } else {
-          pattern += `[\\s\\p{P}\\p{S}]{${sepCount}}`;
-        }
-      } else if (/[\p{P}\p{S}]/u.test(character)) {
-        pattern += escapeRegExp(character);
+        pattern += sepCount === 1
+          ? "[\\s\\p{P}\\p{S}]+"
+          : "[\\s\\p{P}\\p{S}]+";
       } else {
         pattern += escapeRegExp(character);
       }
@@ -217,7 +214,6 @@
     return re.test(title);
   }
 
-  // === Bigram index ===============================================
   function canonicalizeForIndex(value) {
     const chars = Array.from(String(value || "").toLowerCase());
     let result = "";
@@ -371,7 +367,6 @@
     return results;
   }
 
-  // === Persistence ================================================
   function scheduleSaveToStorage() {
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
@@ -416,7 +411,6 @@
     }
   }
 
-  // === Prefetch ===================================================
   let prefetchStarted = false;
   async function prefetchPopularPrefixes() {
     if (prefetchStarted) return;
@@ -430,13 +424,11 @@
           addToAnimeDatabase(results);
         }
       } catch (error) {
-        // ignore individual failures
       }
       await new Promise(resolve => setTimeout(resolve, PREFETCH_DELAY_MS));
     }
   }
 
-  // === HTTP ======================================================
   function requestJson(url, options = {}) {
     return new Promise((resolve, reject) => {
       GM_xmlhttpRequest({
@@ -584,7 +576,6 @@
     try {
       directResults = await requestCandidate(query);
     } catch (error) {
-      // ignore, will try fallbacks
     }
     databaseResults = mergeAnimeResults([directResults]);
     publishResults();
@@ -1930,7 +1921,6 @@
 
     const currentRequest = ++requestId;
 
-    // Мгновенная локальная выдача из persistent DB
     const localMatches = searchLocalDatabase(rawQuery);
     if (localMatches.length > 0) {
       renderSearchResults(
@@ -1940,7 +1930,6 @@
         getAmqTitleIndex()
       );
     } else if (currentResults.length > 0) {
-      // Fallback: фильтруем уже показанное, чтобы не мигало
       const filtered = currentResults.filter(result =>
         findTitleMatches(result.russian, rawQuery) ||
         findTitleMatches(result.amqValue, rawQuery)
@@ -1952,7 +1941,6 @@
       }
     }
 
-    // Фоновый запрос к API — пополнит базу и обновит результаты
     debounceTimer = setTimeout(() => {
       search(rawQuery, currentRequest);
     }, SEARCH_DEBOUNCE_MS);
@@ -2014,7 +2002,7 @@
 
     if (time > 0 && time <= 1 && !autoSubmitArmed) {
       autoSubmitArmed = true;
-      const waitMs = Math.max(0, Math.round((time - 0.1) * 1000));
+      const waitMs = Math.max(0, Math.round((time - 0.05) * 1000));
       if (autoSubmitTimeout) clearTimeout(autoSubmitTimeout);
       autoSubmitTimeout = setTimeout(() => {
         autoSubmitTimeout = null;
@@ -2115,7 +2103,6 @@
   scriptStyle.textContent = SCRIPT_CSS;
   document.head.appendChild(scriptStyle);
 
-  // === Инициализация базы и prefetch ==============================
   loadFromStorage();
   setTimeout(() => {
     prefetchPopularPrefixes().catch(error => {
