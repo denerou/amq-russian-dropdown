@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         AMQ Russian Dropdown
-// @version      4.0.1
+// @version      4.2
 // @description
 // @author       denero
 // @match        https://animemusicquiz.com/*
@@ -28,6 +28,21 @@
 
   const MAX_PATTERN_TRANSLITERATION_LENGTH = 40;
 
+  // === Persistence & prefetch =====================================
+  const DB_STORAGE_KEY = "amq-russian-dropdown-db-v2";
+  const DB_STORAGE_VERSION = 2;
+  const DB_STORAGE_MAX_BYTES = 4 * 1024 * 1024;
+  const SAVE_DEBOUNCE_MS = 3000;
+  const PREFETCH_DELAY_MS = 400;
+  const PREFETCH_START_DELAY_MS = 3000;
+  const PREFETCH_SKIP_THRESHOLD = 1000;
+  const PREFETCH_PREFIXES = [
+    "на", "не", "ка", "то", "ма", "ро", "ко", "мо", "со", "та",
+    "си", "ха", "ми", "ку", "ме", "но", "ру", "са", "те", "ал",
+    "ан", "ар", "бе", "бо", "ва", "ве", "га", "го", "де", "ди",
+    "до", "ев", "ес", "жи", "за", "зи", "иг", "из", "ил", "ин"
+  ];
+
   const TITLE_TRANSLITERATION_GROUPS = [
     ["си", "ши"], ["ти", "чи"], ["цу", "тсу"], ["дзи", "джи"], ["фу", "ху"],
     ["ся", "ша"], ["сю", "шу"], ["сё", "шо"], ["тя", "ча"], ["тю", "чу"],
@@ -44,11 +59,20 @@
 
   const annIdToMalIdMap = new Map();
 
+  // === Local persistent DB ========================================
+  const animeDatabase = new Map();     // animeKey -> anime
+  const animeBigrams = new Map();      // animeKey -> Set<bigram>
+  const bigramIndex = new Map();       // bigram -> Set<animeKey>
+  let saveTimer = null;
+  let dbDirty = false;
+
   let amqTitlesCache = null;
   let amqTitlesCacheTimestamp = 0;
   let amqTitleIndexCache = null;
   let exactAmqTitleIndexCache = null;
   let amqExactStringIndexCache = null;
+
+  const LETTER_RE = /\p{L}/u;
 
   function normalize(value, strict = false) {
     const raw = String(value || "").toLowerCase();
@@ -193,6 +217,226 @@
     return re.test(title);
   }
 
+  // === Bigram index ===============================================
+  function canonicalizeForIndex(value) {
+    const chars = Array.from(String(value || "").toLowerCase());
+    let result = "";
+    let i = 0;
+    while (i < chars.length) {
+      const character = chars[i];
+      if (character === "е" || character === "э" || character === "ё") {
+        result += "е";
+        i += 1;
+        continue;
+      }
+      let matched = false;
+      for (const group of TITLE_TRANSLITERATION_GROUPS) {
+        for (const alternative of group) {
+          if (!alternative) continue;
+          const slice = chars.slice(i, i + alternative.length).join("");
+          if (slice === alternative) {
+            result += group[0];
+            i += alternative.length;
+            matched = true;
+            break;
+          }
+        }
+        if (matched) break;
+      }
+      if (!matched) {
+        result += character;
+        i += 1;
+      }
+    }
+    return result;
+  }
+
+  function extractBigrams(name) {
+    const canonical = canonicalizeForIndex(name);
+    const bigrams = new Set();
+    for (let i = 0; i < canonical.length - 1; i++) {
+      const a = canonical[i];
+      const b = canonical[i + 1];
+      if (LETTER_RE.test(a) && LETTER_RE.test(b)) {
+        bigrams.add(a + b);
+      }
+    }
+    return bigrams;
+  }
+
+  function getQueryBigram(query) {
+    const canonical = canonicalizeForIndex(query);
+    for (let i = 0; i < canonical.length - 1; i++) {
+      const a = canonical[i];
+      const b = canonical[i + 1];
+      if (LETTER_RE.test(a) && LETTER_RE.test(b)) {
+        return a + b;
+      }
+    }
+    return "";
+  }
+
+  function getAnimeDatabaseKey(anime) {
+    if (anime.malId) return `mal:${anime.malId}`;
+    return `${normalizeAmqTitle(anime.russian)}\u0000${normalizeAmqTitle(anime.name)}`;
+  }
+
+  function getAnimeNamesForIndex(anime) {
+    return [
+      anime.russian,
+      ...(Array.isArray(anime.russianAliases) ? anime.russianAliases : []),
+      ...(Array.isArray(anime.synonyms) ? anime.synonyms : [])
+    ].filter(n => typeof n === "string" && n.length > 0);
+  }
+
+  function buildBigramIndexFor(key, anime) {
+    const names = getAnimeNamesForIndex(anime);
+    const allBigrams = new Set();
+    for (const name of names) {
+      for (const bigram of extractBigrams(name)) {
+        allBigrams.add(bigram);
+      }
+    }
+    animeBigrams.set(key, allBigrams);
+    for (const bigram of allBigrams) {
+      let bucket = bigramIndex.get(bigram);
+      if (!bucket) {
+        bucket = new Set();
+        bigramIndex.set(bigram, bucket);
+      }
+      bucket.add(key);
+    }
+  }
+
+  function removeFromBigramIndex(key) {
+    const bigrams = animeBigrams.get(key);
+    if (!bigrams) return;
+    for (const bigram of bigrams) {
+      const bucket = bigramIndex.get(bigram);
+      if (!bucket) continue;
+      bucket.delete(key);
+      if (bucket.size === 0) bigramIndex.delete(bigram);
+    }
+    animeBigrams.delete(key);
+  }
+
+  function addToAnimeDatabase(animes) {
+    if (!Array.isArray(animes) || !animes.length) return;
+    let changed = false;
+    for (const anime of animes) {
+      if (!anime?.russian || !anime?.name) continue;
+      const key = getAnimeDatabaseKey(anime);
+      const existing = animeDatabase.get(key);
+      if (existing) {
+        const merged = {
+          ...existing,
+          ...anime,
+          titlePriority: Math.max(
+            Number(existing.titlePriority) || 0,
+            Number(anime.titlePriority) || 0
+          )
+        };
+        animeDatabase.set(key, merged);
+        removeFromBigramIndex(key);
+        buildBigramIndexFor(key, merged);
+      } else {
+        animeDatabase.set(key, anime);
+        buildBigramIndexFor(key, anime);
+      }
+      changed = true;
+    }
+    if (changed) {
+      dbDirty = true;
+      scheduleSaveToStorage();
+    }
+  }
+
+  function searchLocalDatabase(query) {
+    if (!query || query.length < 2) return [];
+    const bigram = getQueryBigram(query);
+    if (!bigram) return [];
+    const bucket = bigramIndex.get(bigram);
+    if (!bucket || !bucket.size) return [];
+
+    const results = [];
+    for (const key of bucket) {
+      const anime = animeDatabase.get(key);
+      if (!anime) continue;
+      const namesToCheck = getAnimeNamesForIndex(anime);
+      const matchedName = namesToCheck.find(name => findTitleMatches(name, query));
+      if (matchedName) {
+        results.push({ anime, matchedName });
+      }
+    }
+    return results;
+  }
+
+  // === Persistence ================================================
+  function scheduleSaveToStorage() {
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      saveTimer = null;
+      if (!dbDirty) return;
+      dbDirty = false;
+      try {
+        const json = JSON.stringify({
+          version: DB_STORAGE_VERSION,
+          savedAt: Date.now(),
+          animes: [...animeDatabase.values()]
+        });
+        if (json.length > DB_STORAGE_MAX_BYTES) {
+          console.warn(
+            `[AMQ Russian Dropdown] DB too large to persist (${json.length} bytes); skipping save.`
+          );
+          return;
+        }
+        localStorage.setItem(DB_STORAGE_KEY, json);
+      } catch (error) {
+        console.warn("[AMQ Russian Dropdown] Could not save DB to localStorage.", error);
+      }
+    }, SAVE_DEBOUNCE_MS);
+  }
+
+  function loadFromStorage() {
+    try {
+      const raw = localStorage.getItem(DB_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (parsed?.version !== DB_STORAGE_VERSION || !Array.isArray(parsed.animes)) {
+        return;
+      }
+      addToAnimeDatabase(parsed.animes);
+      if (parsed.animes.length) {
+        console.log(
+          `[AMQ Russian Dropdown] Loaded ${parsed.animes.length} cached titles from localStorage.`
+        );
+      }
+    } catch (error) {
+      console.warn("[AMQ Russian Dropdown] Could not load DB from localStorage.", error);
+    }
+  }
+
+  // === Prefetch ===================================================
+  let prefetchStarted = false;
+  async function prefetchPopularPrefixes() {
+    if (prefetchStarted) return;
+    prefetchStarted = true;
+    if (animeDatabase.size >= PREFETCH_SKIP_THRESHOLD) return;
+
+    for (const prefix of PREFETCH_PREFIXES) {
+      try {
+        const results = await requestCachedSearch(prefix);
+        if (Array.isArray(results) && results.length) {
+          addToAnimeDatabase(results);
+        }
+      } catch (error) {
+        // ignore individual failures
+      }
+      await new Promise(resolve => setTimeout(resolve, PREFETCH_DELAY_MS));
+    }
+  }
+
+  // === HTTP ======================================================
   function requestJson(url, options = {}) {
     return new Promise((resolve, reject) => {
       GM_xmlhttpRequest({
@@ -1019,6 +1263,7 @@
     const accumulatedResults = new Map();
     const addResults = animes => {
       if (!Array.isArray(animes) || !animes.length) return;
+      addToAnimeDatabase(animes);
       for (const anime of animes) {
         if (!anime?.russian || !anime?.name) continue;
         const key = anime.malId
@@ -1675,34 +1920,39 @@
       return;
     }
 
-    const isDeleting = lastRawQuery.length > rawQuery.length;
+    lastQuery = query;
+    lastRawQuery = rawQuery;
 
-    const isRelated =
-      query.length > 0 &&
-      lastQuery.length > 0 &&
-      (query.startsWith(lastQuery) || lastQuery.startsWith(query));
-
-    if (!isRelated) {
+    if (query.length < 2) {
       hidePanel();
-    } else if (isDeleting) {
-      clearStaleResults();
-    } else if (currentResults.length > 0) {
-      const matchingResults = currentResults.filter(r =>
-        findTitleMatches(r.russian, rawQuery)
-      );
+      return;
+    }
 
-      if (matchingResults.length > 0) {
-        showResults(matchingResults, rawQuery);
+    const currentRequest = ++requestId;
+
+    // Мгновенная локальная выдача из persistent DB
+    const localMatches = searchLocalDatabase(rawQuery);
+    if (localMatches.length > 0) {
+      renderSearchResults(
+        localMatches.map(match => match.anime),
+        rawQuery,
+        currentRequest,
+        getAmqTitleIndex()
+      );
+    } else if (currentResults.length > 0) {
+      // Fallback: фильтруем уже показанное, чтобы не мигало
+      const filtered = currentResults.filter(result =>
+        findTitleMatches(result.russian, rawQuery) ||
+        findTitleMatches(result.amqValue, rawQuery)
+      );
+      if (filtered.length > 0) {
+        showResults(filtered, rawQuery);
       } else {
         clearStaleResults();
       }
     }
 
-    lastQuery = query;
-    lastRawQuery = rawQuery;
-    const currentRequest = ++requestId;
-
-    if (query.length < 2) return;
+    // Фоновый запрос к API — пополнит базу и обновит результаты
     debounceTimer = setTimeout(() => {
       search(rawQuery, currentRequest);
     }, SEARCH_DEBOUNCE_MS);
@@ -1864,5 +2114,13 @@
   const scriptStyle = document.createElement("style");
   scriptStyle.textContent = SCRIPT_CSS;
   document.head.appendChild(scriptStyle);
+
+  // === Инициализация базы и prefetch ==============================
+  loadFromStorage();
+  setTimeout(() => {
+    prefetchPopularPrefixes().catch(error => {
+      console.warn("[AMQ Russian Dropdown] Prefetch failed.", error);
+    });
+  }, PREFETCH_START_DELAY_MS);
 
 })();
