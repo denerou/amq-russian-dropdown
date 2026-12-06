@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         AMQ Russian Dropdown
-// @version      4.21
+// @version      4.22
 // @description
 // @author       denero
 // @match        https://animemusicquiz.com/*
@@ -18,7 +18,7 @@
 
   const API_BASE = "https://amq.mistnotalone.com";
 
-  const SEARCH_DEBOUNCE_MS = 50;
+  const SEARCH_DEBOUNCE_MS = 150;
   const AMQ_TITLES_CACHE_TTL_MS = 60 * 1000;
   const MAX_LISTENER_ATTEMPTS = 240;
 
@@ -1515,10 +1515,6 @@
     row.className = "shiEntry";
     const label = document.createElement("div");
     label.className = "shiEntryTitle";
-    label.setAttribute(
-      "data-i18n",
-      "song_history.song_window.anime_russian"
-    );
     label.textContent = "Anime Russian";
     const value = document.createElement("div");
     value.className = "shiEntryValue";
@@ -1558,9 +1554,7 @@
 
     if (mainContainer) {
       const mainValue = ensureSongHistoryRussianEntry(mainContainer);
-      const label = mainValue.parentElement?.querySelector(
-        '[data-i18n="song_history.song_window.anime_russian"]'
-      );
+      const label = mainValue.parentElement?.querySelector('.shiEntryTitle');
       const languageText = document.querySelector("#smLanguageCurrentText")?.textContent.trim() || "";
       const labelText = languageText === "Русский язык" ? "Название (рус.)" : "Anime Russian";
       if (label && label.textContent !== labelText) label.textContent = labelText;
