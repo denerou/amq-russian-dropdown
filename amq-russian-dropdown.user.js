@@ -18,7 +18,7 @@
 
   const API_BASE = "https://amq.mistnotalone.com";
 
-  const SEARCH_DEBOUNCE_MS = 150;
+  const SEARCH_DEBOUNCE_MS = 50;
   const AMQ_TITLES_CACHE_TTL_MS = 60 * 1000;
   const MAX_LISTENER_ATTEMPTS = 240;
 
